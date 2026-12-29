@@ -1,62 +1,116 @@
-import requests
+"""Generate offline reports from local access logs you are authorized to inspect."""
 
-def checkip(uid):
-    
-    l=[]
-    loca={datainput!!!!!}
-    lid=[]
-    f = open('access.log','r')
-    lines = f.readlines()
-    for line1 in lines:
-        k=line1.split()
-        if 'email' in k[-1].split(':'):
-            if k[2].split(':')[0]=='tcp':
-                l.append(k[2].split(':')[1])
-                lid.append(k[-1].split(':')[1].split('@')[0])
-            else:
-                l.append(k[2].split(':')[0])
-                lid.append(k[-1].split(':')[1].split('@')[0])
-    l=list(set(l))
-    # loca=ipcache(l)
-    lid=list(set(lid))
-    
-    if uid =='':
-        for uid in lid:
-            file = open(uid+'.txt','w')
-            for line2 in lines:
-                if uid in line2:
-                    k=line2.split()
-                    if k[2].split(':')[0]=='tcp':
-                        file.write(k[0]+' '+k[1]+' IP: '+k[2].split(':')[1]+' City:'+loca.get(k[2].split(':')[1])+'        '+k[4].split(':',1)[1]+'\n')
-                    else:
-                        file.write(k[0]+' '+k[1]+' IP: '+k[2].split(':')[0]+' City:'+loca.get(k[2].split(':')[0])+'        '+k[4].split(':',1)[1]+'\n')
-            file.close()
-    else:
-        file = open(uid+'.txt','w')
-        for line3 in lines:
-            if uid in line3:
-                k=line3.split()
-                if k[2].split(':')[0]=='tcp':
-                    file.write(k[0]+' '+k[1]+' IP: '+k[2].split(':')[1]+' City:'+loca.get(k[2].split(':')[1])+'        '+k[4].split(':',1)[1]+'\n')
-                else:
-                    file.write(k[0]+' '+k[1]+' IP: '+k[2].split(':')[0]+' City:'+loca.get(k[2].split(':')[0])+'        '+k[4].split(':',1)[1]+'\n')
-        file.close()
-    f.close()
+import argparse
+import ipaddress
+import json
+import os
+import re
+from collections import defaultdict
+from pathlib import Path
 
-def ipcache(l):
-    loca={}
-    st={}
-    for i in l:
-        response = requests.get('http://ipinfo.io/'+i+'?token=1b39e3c666cb4a')
-        st=response.json()
-        loca[i]=st.get('city')
-    return loca
+
+_SAFE_UID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def safe_uid(uid):
+    return _SAFE_UID.fullmatch(uid) is not None
+
+
+def source_ip(value):
+    """Accept IPv4, IPv4:port, and bracketed IPv6, with optional transport."""
+    if value.startswith(("tcp:", "udp:")):
+        value = value[4:]
+    if value.startswith("["):
+        host, close, rest = value[1:].partition("]")
+        if not close or (rest and not re.fullmatch(r":\d+", rest)):
+            raise ValueError("invalid bracketed address")
+        value = host
+    elif value.count(":") == 1:
+        host, _, port = value.partition(":")
+        if not port.isdecimal():
+            raise ValueError("invalid port")
+        value = host
+    return str(ipaddress.ip_address(value))
+
+
+def parse_line(line):
+    fields = line.split()
+    if len(fields) < 6 or not fields[-1].startswith("email:"):
+        return None
+    uid = fields[-1][6:].split("@", 1)[0]
+    if not safe_uid(uid):
+        return None
+    try:
+        address = source_ip(fields[2])
+    except ValueError:
+        return None
+    _, separator, destination = fields[4].partition(":")
+    if not separator or not destination:
+        return None
+    return uid, fields[0], fields[1], address, destination
+
+
+def load_cities(path):
+    if path is None:
+        return {}
+    with Path(path).open(encoding="utf-8") as file:
+        data = json.load(file)
+    if not isinstance(data, dict):
+        raise ValueError("city map must be a JSON object")
+    result = {}
+    for address, city in data.items():
+        address = str(ipaddress.ip_address(address))
+        if city is not None and not isinstance(city, str):
+            raise ValueError("city values must be strings or null")
+        if city:
+            result[address] = " ".join(city.split())
+    return result
+
+
+def checkip(uid="", log_path="access.log", output_dir=".", cities=None):
+    """Return written report paths; never contact any external service."""
+    if uid and not safe_uid(uid):
+        raise ValueError("UID must contain only letters, digits, dot, underscore or hyphen")
+    cities = cities or {}
+    groups = defaultdict(list)
+    if uid:
+        groups[uid]  # Preserve an explicitly selected empty report.
+    with Path(log_path).open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            record = parse_line(line)
+            if record is None:
+                continue
+            record_uid, date, time, address, destination = record
+            if uid and record_uid != uid:
+                continue
+            city = cities.get(address) or "unknown"
+            groups[record_uid].append(f"{date} {time} IP: {address} City:{city}        {destination}\n")
+
+    root = Path(output_dir)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    written = []
+    # Exclusive creation also rejects existing symlinks and preserves earlier reports.
+    for record_uid, lines in sorted(groups.items()):
+        path = root / (record_uid + ".txt")
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.writelines(lines)
+        written.append(path)
+    return written
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--log", default="access.log", help="local access log")
+    parser.add_argument("--uid", default="", help="exact UID before @ (default: all)")
+    parser.add_argument("--output-dir", default=".", help="new report directory")
+    parser.add_argument("--city-map", help="optional local JSON mapping IP addresses to cities")
+    args = parser.parse_args()
+    try:
+        checkip(args.uid, args.log, args.output_dir, load_cities(args.city_map))
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"checkIP: {error}\n")
+
 
 if __name__ == "__main__":
-    checkip('')
-
-
-
-
-
-
+    main()

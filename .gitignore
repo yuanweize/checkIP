@@ -2,3 +2,12 @@
 /.vscode
 /a.log
 /access.log
+# Local logs, city mappings and generated reports
+access.log
+cities.json
+reports/
+alice-report/
+*.txt
+
+__pycache__/
+*.py[cod]
