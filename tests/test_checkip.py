@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from checkip import checkip, load_cities, parse_line, source_ip
 
@@ -52,8 +53,42 @@ class Reports(unittest.TestCase):
         self.assertEqual(source_ip("tcp:192.0.2.10:123"), "192.0.2.10")
         self.assertEqual(source_ip("udp:[2001:db8::5]:443"), "2001:db8::5")
         self.assertIsNone(parse_line("bad line"))
+        for value in ("192.0.2.10:invalid", "192.0.2.10:65536",
+                      "udp:[2001:db8::5]:99999", "192.0.2.10:１２３"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                source_ip(value)
+        self.assertEqual(source_ip("tcp:192.0.2.10:65535"), "192.0.2.10")
+
+    def test_casefold_conflict_preflight(self):
+        self.log.write_text(LOG + LOG.replace("email:alice@", "email:Alice@"))
+        output = self.path / "collision"
         with self.assertRaises(ValueError):
-            source_ip("192.0.2.10:invalid")
+            checkip("", self.log, output)
+        self.assertFalse(output.exists())
+
+    def test_failed_write_or_close_is_retryable(self):
+        real_fdopen = os.fdopen
+        for fail_close in (False, True):
+            with self.subTest(fail_close=fail_close):
+                output = self.path / ("failed_close" if fail_close else "failed_write")
+                class BrokenStream:
+                    def __init__(self, fd, *args, **kwargs):
+                        self.stream = real_fdopen(fd, *args, **kwargs)
+                    def __enter__(self):
+                        return self
+                    def writelines(self, lines):
+                        self.stream.write("partial")
+                        if not fail_close:
+                            raise OSError("fixture write failure")
+                    def __exit__(self, *exc):
+                        self.stream.close()
+                        if fail_close:
+                            raise OSError("fixture close failure")
+                with patch("checkip.os.fdopen", side_effect=BrokenStream):
+                    with self.assertRaises(OSError):
+                        checkip("alice", self.log, output)
+                self.assertFalse((output / "alice.txt").exists())
+                self.assertEqual(checkip("alice", self.log, output), [output / "alice.txt"])
 
     def test_cli_with_optional_city_map(self):
         city_file = self.path / "cities.json"

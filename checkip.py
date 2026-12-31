@@ -16,19 +16,27 @@ def safe_uid(uid):
     return _SAFE_UID.fullmatch(uid) is not None
 
 
+def _validate_port(port):
+    # Avoid accepting non-ASCII digits or attempting a huge integer conversion.
+    digits = port.lstrip("0") or "0"
+    if not re.fullmatch(r"[0-9]+", port) or len(digits) > 5 or int(digits) > 65535:
+        raise ValueError("invalid port")
+
+
 def source_ip(value):
     """Accept IPv4, IPv4:port, and bracketed IPv6, with optional transport."""
     if value.startswith(("tcp:", "udp:")):
         value = value[4:]
     if value.startswith("["):
         host, close, rest = value[1:].partition("]")
-        if not close or (rest and not re.fullmatch(r":\d+", rest)):
+        if not close or (rest and not rest.startswith(":")):
             raise ValueError("invalid bracketed address")
+        if rest:
+            _validate_port(rest[1:])
         value = host
     elif value.count(":") == 1:
         host, _, port = value.partition(":")
-        if not port.isdecimal():
-            raise ValueError("invalid port")
+        _validate_port(port)
         value = host
     return str(ipaddress.ip_address(value))
 
@@ -86,6 +94,15 @@ def checkip(uid="", log_path="access.log", output_dir=".", cities=None):
             city = cities.get(address) or "unknown"
             groups[record_uid].append(f"{date} {time} IP: {address} City:{city}        {destination}\n")
 
+    # Reject UID names that collide on case-insensitive filesystems before
+    # creating output, consistently on all platforms.
+    names = set()
+    for record_uid in groups:
+        name = (record_uid + ".txt").casefold()
+        if name in names:
+            raise ValueError("UIDs have conflicting report filenames")
+        names.add(name)
+
     root = Path(output_dir)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     written = []
@@ -93,8 +110,25 @@ def checkip(uid="", log_path="access.log", output_dir=".", cities=None):
     for record_uid, lines in sorted(groups.items()):
         path = root / (record_uid + ".txt")
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.writelines(lines)
+        created = os.fstat(fd)
+        try:
+            try:
+                output = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with output:
+                output.writelines(lines)
+        except BaseException:
+            # Remove only this attempt's incomplete file, never a preexisting
+            # report or a replacement we can detect.
+            try:
+                current = path.lstat()
+                if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
         written.append(path)
     return written
 
