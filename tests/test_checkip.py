@@ -102,6 +102,23 @@ class Reports(unittest.TestCase):
         self.assertIn("City:Example City", report)
         self.assertIn("City:unknown", report)
 
+    def test_cli_warns_on_unsupported_log_without_leaking_content(self):
+        unsupported = "2026/12/29 09:00:00.123456 from tcp:192.0.2.10:12345 accepted tcp:service.example:443 [in >> out] email: alice@example.test"
+        self.log.write_text(unsupported + "\n\n")
+        for extra in ([], ["--uid", "alice"]):
+            output = self.path / ("empty_uid" if extra else "all_unsupported")
+            run = subprocess.run([sys.executable, str(ROOT / "checkip.py"), "--log", str(self.log),
+                                  "--output-dir", str(output)] + extra,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0)
+            self.assertIn("skipped 1 of 1 records", run.stderr)
+            self.assertNotIn("alice@example.test", run.stderr)
+            self.assertNotIn("192.0.2.10", run.stderr)
+            if extra:
+                self.assertEqual((output / "alice.txt").read_text(), "")
+            else:
+                self.assertEqual(list(output.glob("*.txt")), [])
+
     def test_no_overwrites_or_symlink_following(self):
         output = self.path / "reports"
         output.mkdir()

@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -75,7 +76,7 @@ def load_cities(path):
     return result
 
 
-def checkip(uid="", log_path="access.log", output_dir=".", cities=None):
+def checkip(uid="", log_path="access.log", output_dir=".", cities=None, *, report_skipped=False):
     """Return written report paths; never contact any external service."""
     if uid and not safe_uid(uid):
         raise ValueError("UID must contain only letters, digits, dot, underscore or hyphen")
@@ -83,16 +84,25 @@ def checkip(uid="", log_path="access.log", output_dir=".", cities=None):
     groups = defaultdict(list)
     if uid:
         groups[uid]  # Preserve an explicitly selected empty report.
+    total = skipped = 0
     with Path(log_path).open(encoding="utf-8", errors="replace") as log:
         for line in log:
+            if not line.strip():
+                continue
+            total += 1
             record = parse_line(line)
             if record is None:
+                skipped += 1
                 continue
             record_uid, date, time, address, destination = record
             if uid and record_uid != uid:
                 continue
             city = cities.get(address) or "unknown"
             groups[record_uid].append(f"{date} {time} IP: {address} City:{city}        {destination}\n")
+
+    if report_skipped and skipped:
+        print(f"checkIP: skipped {skipped} of {total} records (unsupported or malformed)",
+              file=sys.stderr)
 
     # Reject UID names that collide on case-insensitive filesystems before
     # creating output, consistently on all platforms.
@@ -128,6 +138,10 @@ def checkip(uid="", log_path="access.log", output_dir=".", cities=None):
                     path.unlink()
             except FileNotFoundError:
                 pass
+            except OSError:
+                if report_skipped:
+                    print("checkIP: incomplete report cleanup failed; inspect the output directory",
+                          file=sys.stderr)
             raise
         written.append(path)
     return written
@@ -141,7 +155,7 @@ def main():
     parser.add_argument("--city-map", help="optional local JSON mapping IP addresses to cities")
     args = parser.parse_args()
     try:
-        checkip(args.uid, args.log, args.output_dir, load_cities(args.city_map))
+        checkip(args.uid, args.log, args.output_dir, load_cities(args.city_map), report_skipped=True)
     except (OSError, ValueError) as error:
         parser.exit(1, f"checkIP: {error}\n")
 
